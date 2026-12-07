@@ -1,0 +1,101 @@
+name: GPU Simulator
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# the custom GEMM test and runs it on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). The simulator is functional
+# only, with no timing model, so it complements runs on real GPUs and does not
+# replace them.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "custom-gemm/**"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gemm:
+    name: custom-gemm test (CUDA 13.0 and simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      # library-path false: the test links the toolkit's cuBLAS, and it runs
+      # under `vgpu run`, which supplies the simulator's libraries.
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+          library-path: 'false'
+
+      # CMakeLists.txt hard-codes the CUDA architecture to 86. The simulator
+      # runs PTX only, so this checkout (not the repository) is patched to
+      # 90-virtual, and the shared CUDA runtime it requires is set on the
+      # command line.
+      - name: Configure
+        run: |
+          sed -i 's/^set(CMAKE_CUDA_ARCHITECTURES 86)$/set(CMAKE_CUDA_ARCHITECTURES 90-virtual)/' custom-gemm/CMakeLists.txt
+          grep -n '^set(CMAKE_CUDA_ARCHITECTURES' custom-gemm/CMakeLists.txt
+          cmake -S custom-gemm -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-13.0 \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build
+        run: cmake --build build -j3
+
+      # The test compares the naive and tiled kernels with cuBLAS and exits 1
+      # on a mismatch. It defaults to 4096^3, which is too large for the
+      # simulator, so two small shapes are run (the second is not a multiple
+      # of the 16x16 block or the 32-wide tile). --counters prints one line
+      # per kernel launch on stderr; the job checks that both kernels ran and
+      # that each shape makes 44 launches (22 per kernel: one correctness run,
+      # one warm-up and 20 timed).
+      - name: Test on the simulated H100
+        run: |
+          mkdir -p logs
+          fail=
+          check() {
+            name=$1; shift
+            set +e
+            timeout -s KILL 900 vgpu run --gpu nvidia/h100 --counters ./build/test_gemm "$@" > "logs/$name.out" 2> "logs/$name.err"
+            rc=$?
+            set -e
+            n=$(grep -c '^\[vgpu\]\[counters\] ' "logs/$name.err" || true)
+            echo "$name: exit $rc, $n kernel launches"
+            cat "logs/$name.out"
+            bad=
+            [ $rc -eq 0 ] || bad="exit $rc"
+            grep -q 'virtual GPU platform initialized: 1 x nvidia/h100' "logs/$name.err" || bad="$bad, no simulated H100"
+            if grep -v '^\[vgpu\]\[counters\] ' "logs/$name.err" | cat - "logs/$name.out" \
+                | grep -qE 'VirtualGPU error|no CUDA-capable|CUDA error|FAILED|[Ss]kipp'; then
+              bad="$bad, error, failure or skip message"
+            fi
+            grep -qF 'Naive vs cuBLAS: PASSED' "logs/$name.out" || bad="$bad, naive check missing"
+            grep -qF 'Tiled vs cuBLAS: PASSED' "logs/$name.out" || bad="$bad, tiled check missing"
+            [ "$n" = 44 ] || bad="$bad, expected 44 launches"
+            for k in gemm_naive_kernel gemm_tiled_kernel; do
+              grep -qE "^\[vgpu\]\[counters\] _Z[A-Za-z0-9_]*${k}" "logs/$name.err" || bad="$bad, no $k launch"
+            done
+            if [ -n "$bad" ]; then
+              echo "::error::$name: ${bad#, }"
+              grep -v '^\[vgpu\]\[counters\] \|^    ' "logs/$name.err" | tail -n 30
+              fail=1
+            fi
+          }
+          check square 64 64 64
+          check odd 100 70 50
+          [ -z "$fail" ]
